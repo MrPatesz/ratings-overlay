@@ -1,0 +1,46 @@
+:root {
+  font-family: Inter, system-ui, Arial, sans-serif;
+  line-height: 1.5;
+  font-weight: 400;
+  color: #fff;
+  background: #14181c;
+}
+
+body {
+  margin: 0;
+  min-width: 280px;
+}
+
+#app {
+  padding: 18px;
+}
+
+main {
+  text-align: center;
+}
+
+h1 {
+  margin: 10px 0 4px;
+  font-size: 17px;
+}
+
+p {
+  margin: 0;
+  color: #b9c2cc;
+  font-size: 13px;
+}
+
+.mark {
+  display: flex;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+}
+
+.mark span {
+  display: block;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #00e054;
+}

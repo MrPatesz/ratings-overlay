@@ -1,0 +1,278 @@
+export default defineContentScript({
+  matches: [
+    'https://www.disneyplus.com/*',
+    'https://www.hbomax.com/*',
+  ],
+  main() {
+    type RatingResponse =
+      | { found: true; rating: number; url: string }
+      | { found: false }
+      | { error: true }
+      | { series: true };
+
+    type RatingRequest = {
+      title: string;
+      year?: string;
+      mediaType?: 'film' | 'series';
+    };
+
+    const BADGE_ATTRIBUTE = 'data-letterboxd-rating';
+    const host = window.location.hostname;
+    const isHboMax =
+      host.endsWith('hbomax.com') || host.endsWith('max.com');
+    const isDisneyPlus = host.endsWith('disneyplus.com');
+
+    const stripBrowserMarks = (value: string) =>
+      value
+        .replace(/[\u2066-\u2069]/gu, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const hboTitle = (root: HTMLElement) => {
+      const primary = root.querySelector<HTMLElement>(
+        '[class*="StyledPrimaryTitle"], [class*="StyledTitleWrapper"]',
+      );
+      const backup = root.querySelector<HTMLElement>(
+        '[class*="StyledTileBackupImageText"]',
+      );
+      const ariaTitle = root
+        .querySelector<HTMLElement>('a[aria-label]')
+        ?.getAttribute('aria-label');
+      const title =
+        primary?.textContent ??
+        backup?.textContent ??
+        ariaTitle;
+      return stripBrowserMarks(
+        (title ?? '')
+          .split(/\.\s*(?:\d+\s*\/|\d+\.\s*sor|A készítés éve|Top Ten)\b/iu)[0] ?? ''
+          .replace(/\s+(?:season|évad|episode|epizód)\s+\d.*$/iu, '')
+          .replace(/\s+\(\d{4}\).*$/u, '')
+          .replace(/\s+\d{4}\s*$/, ''),
+      );
+    };
+
+    const disneyTitle = (root: HTMLElement) => {
+      const img = root.querySelector<HTMLImageElement>('img[alt]');
+      if (img?.alt) return stripBrowserMarks(img.alt);
+      const ariaTitle = root.querySelector<HTMLElement>('a[aria-label]')?.getAttribute('aria-label');
+      return stripBrowserMarks(
+        ariaTitle?.replace(/\s+(?:Ha ezt választod|műsor részletei).*$/iu, '') ?? '',
+      );
+    };
+
+    const hboYear = (root: HTMLElement) =>
+      root.querySelector<HTMLElement>('[data-testid="metadata_release_year"]')?.textContent?.trim();
+
+    const hboMediaType = (root: HTMLElement): 'film' | 'series' => {
+      const anchor = root.querySelector<HTMLAnchorElement>('a[href]');
+      if (anchor?.getAttribute('href')?.startsWith('/series/')) return 'series';
+      if (anchor?.getAttribute('href')?.startsWith('/show/')) return 'series';
+      return 'film';
+    };
+
+    const posterContainer = (root: HTMLElement) => {
+      if (isHboMax) {
+        return (
+          root.querySelector<HTMLElement>('[data-testid$="_tileImage"]') ??
+          root.querySelector<HTMLElement>('img')?.parentElement ??
+          null
+        );
+      }
+      if (isDisneyPlus) {
+        return (
+          root.querySelector<HTMLElement>('[data-testid="poster-set-item-background"]') ??
+          root.querySelector<HTMLElement>('img')?.parentElement ??
+          null
+        );
+      }
+      return null;
+    };
+
+    type BadgeState = 'loading' | 'found' | 'not-found' | 'error' | 'series';
+
+    const ensureBadge = (
+      container: HTMLElement,
+      state: BadgeState,
+      rating?: number,
+      url?: string,
+    ) => {
+      container.style.position ||= 'relative';
+      let badge = container.querySelector<HTMLAnchorElement>(`[${BADGE_ATTRIBUTE}]`);
+      if (!badge) {
+        badge = document.createElement('a') as HTMLAnchorElement;
+        badge.setAttribute(BADGE_ATTRIBUTE, 'true');
+        badge.style.position = 'absolute';
+        badge.style.left = '8px';
+        badge.style.bottom = '8px';
+        badge.style.zIndex = '20';
+        badge.style.display = 'inline-flex';
+        badge.style.alignItems = 'center';
+        badge.style.gap = '4px';
+        badge.style.padding = '5px 7px';
+        badge.style.borderRadius = '6px';
+        badge.style.background = 'rgba(0, 16, 24, 0.92)';
+        badge.style.boxShadow = '0 2px 8px rgba(0, 0, 0, 0.35)';
+        badge.style.color = '#fff';
+        badge.style.fontFamily = 'Arial, Helvetica, sans-serif';
+        badge.style.fontSize = '13px';
+        badge.style.fontWeight = '700';
+        badge.style.lineHeight = '1';
+        badge.style.textDecoration = 'none';
+        badge.style.pointerEvents = 'auto';
+        badge.innerHTML =
+          '<span aria-hidden="true" style="color:#00e054;font-size:15px">★</span>' +
+          '<span class="letterboxd-rating-value"></span>';
+        container.appendChild(badge);
+      }
+
+      badge.dataset.letterboxdState = state;
+
+      if (state === 'found' && rating !== undefined && url) {
+        badge.setAttribute('href', url);
+        badge.target = '_blank';
+        badge.rel = 'noopener noreferrer';
+        badge.setAttribute(
+          'aria-label',
+          `Letterboxd average rating: ${rating.toFixed(1)} out of 5`,
+        );
+        badge.removeAttribute('aria-busy');
+        badge.style.pointerEvents = 'auto';
+        badge.querySelector<HTMLElement>('.letterboxd-rating-value')!.textContent =
+          rating.toFixed(1);
+        return;
+      }
+
+      badge.removeAttribute('href');
+      badge.removeAttribute('target');
+      badge.removeAttribute('rel');
+      badge.removeAttribute('aria-busy');
+      badge.style.pointerEvents = 'none';
+
+      if (state === 'loading') {
+        badge.setAttribute('aria-label', 'Loading Letterboxd rating');
+        badge.setAttribute('aria-busy', 'true');
+        badge.querySelector<HTMLElement>('.letterboxd-rating-value')!.textContent =
+          'Loading';
+      } else if (state === 'series') {
+        badge.setAttribute('aria-label', 'TV series');
+        badge.querySelector<HTMLElement>('.letterboxd-rating-value')!.textContent =
+          'Series';
+      } else if (state === 'error') {
+        badge.setAttribute('aria-label', 'Letterboxd rating unavailable');
+        badge.querySelector<HTMLElement>('.letterboxd-rating-value')!.textContent =
+          'Error';
+      } else {
+        badge.setAttribute('aria-label', 'No Letterboxd rating found');
+        badge.querySelector<HTMLElement>('.letterboxd-rating-value')!.textContent =
+          'N/A';
+      }
+    };
+
+    document.addEventListener(
+      'pointerdown',
+      (event) => {
+        if ((event.target as HTMLElement | null)?.closest(`[${BADGE_ATTRIBUTE}]`)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      },
+      true,
+    );
+
+    document.addEventListener(
+      'click',
+      (event) => {
+        const badge = (event.target as HTMLElement | null)?.closest<HTMLAnchorElement>(
+          `a[${BADGE_ATTRIBUTE}]`,
+        );
+        if (!badge) return;
+
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        window.open(badge.href, '_blank', 'noopener,noreferrer');
+      },
+      true,
+    );
+
+    const processPoster = async (root: HTMLElement) => {
+      if (root.hasAttribute(BADGE_ATTRIBUTE) || root.dataset.letterboxdProcessed === 'true') {
+        return;
+      }
+
+      const title = isHboMax ? hboTitle(root) : disneyTitle(root);
+      if (!title) return;
+      root.dataset.letterboxdProcessed = 'true';
+
+      const container = posterContainer(root);
+      if (!container) return;
+
+      ensureBadge(container, 'loading');
+
+      try {
+        const payload: RatingRequest = {
+          title,
+          year: isHboMax ? hboYear(root) : undefined,
+          mediaType: isHboMax ? hboMediaType(root) : undefined,
+        };
+        const response = (await browser.runtime.sendMessage({
+          type: 'letterboxd-rating',
+          payload,
+        })) as RatingResponse;
+
+        if (response && 'error' in response && response.error) {
+          ensureBadge(container, 'error');
+          return;
+        }
+
+        if (response && 'series' in response && response.series) {
+          ensureBadge(container, 'series');
+          return;
+        }
+
+        if (!('found' in response) || !response.found) {
+          ensureBadge(container, 'not-found');
+          return;
+        }
+        ensureBadge(container, 'found', response.rating, response.url);
+      } catch {
+        ensureBadge(container, 'error');
+      }
+    };
+
+    const scan = () => {
+      if (isHboMax) {
+        document
+          .querySelectorAll<HTMLElement>(
+            '[class*="StyledTileWrapper"], [data-testid$="_tile"], [data-tile-grid]',
+          )
+          .forEach((root) => {
+            const poster = root.closest<HTMLElement>(
+              '[class*="StyledTileWrapper"]',
+            ) ?? root;
+            void processPoster(poster);
+          });
+      }
+
+      if (isDisneyPlus) {
+        document
+          .querySelectorAll<HTMLElement>(
+            '[data-testid="set-shelf-item"], [data-testid="set-item"]',
+          )
+          .forEach((element) => {
+            const poster = element.closest<HTMLElement>(
+              '[data-testid="set-shelf-item"], ._18tvqir1',
+            ) ?? element;
+            void processPoster(poster);
+          });
+      }
+    };
+
+    scan();
+    const observer = new MutationObserver(() => scan());
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: false,
+    });
+  },
+});
