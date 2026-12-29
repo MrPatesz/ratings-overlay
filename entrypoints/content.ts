@@ -8,12 +8,13 @@ export default defineContentScript({
       | { found: true; rating: number; url: string }
       | { found: false }
       | { error: true }
-      | { series: true };
+      | { series: true }
+      | { live: true };
 
     type RatingRequest = {
       title: string;
       year?: string;
-      mediaType?: 'film' | 'series';
+      mediaType?: 'film' | 'series' | 'live';
     };
 
     const BADGE_ATTRIBUTE = 'data-letterboxd-rating';
@@ -97,10 +98,26 @@ export default defineContentScript({
       return titleText?.match(/\((19\d{2}|20\d{2})\)/u)?.[1];
     };
 
-    const hboMediaType = (root: HTMLElement): 'film' | 'series' => {
-      const anchor = root.querySelector<HTMLAnchorElement>('a[href]');
-      if (anchor?.getAttribute('href')?.startsWith('/series/')) return 'series';
-      if (anchor?.getAttribute('href')?.startsWith('/show/')) return 'series';
+    const hboMediaType = (
+      root: HTMLElement,
+      title: string,
+    ): 'film' | 'series' | 'live' => {
+      const href = root.querySelector<HTMLAnchorElement>('a[href]')?.getAttribute('href') ?? '';
+      if (
+        /^\/(?:sport|sports|live|channel|event|schedule)(?:\/|\?|$)/iu.test(href) ||
+        root.querySelector('[id^="live:"]') !== null ||
+        root.querySelector('[data-testid="metadata_schedule"]') !== null
+      ) {
+        return 'live';
+      }
+      if (
+        href.startsWith('/series/') ||
+        href.startsWith('/show/') ||
+        /^(?:\d+\.\s*(?:évad|season)|S\d+\s*E\d+)\b/iu.test(title) ||
+        /\b(?:évad|season)\s*\d+\b.*\b(?:rész|epizód|episode)\b/iu.test(title)
+      ) {
+        return 'series';
+      }
       return 'film';
     };
 
@@ -122,7 +139,7 @@ export default defineContentScript({
       return null;
     };
 
-    type BadgeState = 'loading' | 'found' | 'not-found' | 'error' | 'series';
+    type BadgeState = 'loading' | 'found' | 'not-found' | 'error' | 'series' | 'live';
 
     const ensureBadge = (
       container: HTMLElement,
@@ -191,6 +208,10 @@ export default defineContentScript({
         badge.setAttribute('aria-label', 'TV series');
         badge.querySelector<HTMLElement>('.letterboxd-rating-value')!.textContent =
           'Series';
+      } else if (state === 'live') {
+        badge.setAttribute('aria-label', 'Live stream');
+        badge.querySelector<HTMLElement>('.letterboxd-rating-value')!.textContent =
+          'Live';
       } else if (state === 'error') {
         badge.setAttribute('aria-label', 'Letterboxd rating unavailable');
         badge.querySelector<HTMLElement>('.letterboxd-rating-value')!.textContent =
@@ -246,7 +267,7 @@ export default defineContentScript({
         const payload: RatingRequest = {
           title,
           year: isHboMax ? hboYear(root) : undefined,
-          mediaType: isHboMax ? hboMediaType(root) : undefined,
+          mediaType: isHboMax ? hboMediaType(root, title) : undefined,
         };
         const response = (await browser.runtime.sendMessage({
           type: 'letterboxd-rating',
@@ -255,6 +276,11 @@ export default defineContentScript({
 
         if (response && 'error' in response && response.error) {
           ensureBadge(container, 'error');
+          return;
+        }
+
+        if (response && 'live' in response && response.live) {
+          ensureBadge(container, 'live');
           return;
         }
 

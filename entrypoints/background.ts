@@ -2,14 +2,15 @@ export default defineBackground(() => {
   type RatingRequest = {
     title: string;
     year?: string;
-    mediaType?: 'film' | 'series';
+    mediaType?: 'film' | 'series' | 'live';
   };
 
   type RatingResponse =
     | { found: true; rating: number; url: string }
     | { found: false }
     | { error: true }
-    | { series: true };
+    | { series: true }
+    | { live: true };
 
   type ResolvedRatingResponse = Extract<
     RatingResponse,
@@ -549,6 +550,11 @@ export default defineBackground(() => {
         rating: result.rating,
         url: result.url,
       });
+    } else if ('live' in result && result.live) {
+      console.info(
+        `[Letterboxd] LIVE "${label}"`,
+        reasons.length > 0 ? reasons.join('; ') : 'Identified as a live stream',
+      );
     } else if ('series' in result && result.series) {
       console.info(
         `[Letterboxd] SERIES "${label}"`,
@@ -580,6 +586,13 @@ export default defineBackground(() => {
 
       const payload = (message as { payload?: RatingRequest }).payload;
       if (!payload?.title) return Promise.resolve({ found: false });
+      if (payload.mediaType === 'live') {
+        const result: RatingResponse = { live: true };
+        describeLookup(payload, result, [
+          `HBO tile identifies "${payload.title}" as a live stream`,
+        ]);
+        return Promise.resolve(result);
+      }
       if (payload.mediaType === 'series') {
         const anchorTitle = payload.title;
         const result: RatingResponse = { series: true };
@@ -629,7 +642,7 @@ export default defineBackground(() => {
           metadata = await resolveMediaMetadata(
             effectivePayload.title,
             effectivePayload.year,
-            effectivePayload.mediaType,
+            effectivePayload.mediaType === 'film' ? 'film' : undefined,
           );
         } catch (error) {
           reasons.push(
