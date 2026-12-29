@@ -160,14 +160,25 @@ export default defineBackground(() => {
     return result;
   };
 
-  const variants = (title: string) => {
-    const cleaned = title
-      .replace(/\s*\((?:feliratos változat|szinkronos változat|eredeti változat)\)\s*$/iu, '')
+  const cleanTitle = (title: string) => {
+    let cleaned = title.trim();
+    const editionSuffix =
+      /\s*\([^()]*(?:változat|verzió|edition|version|cut|unrated|extended|director'?s|theatrical|subtitled|dubbed|remastered|restored|uncut|imax|3d|4k|uhd)[^()]*\)\s*$/iu;
+    while (editionSuffix.test(cleaned)) {
+      cleaned = cleaned.replace(editionSuffix, '').trim();
+    }
+    return cleaned
       .replace(/\s*[:\-–—]\s*(?:season|évad)\s*\d+\s*$/iu, '')
       .trim();
+  };
+
+  const variants = (title: string) => {
+    const cleaned = cleanTitle(title);
     const values = [cleaned];
     const beforeColon = cleaned.split(':')[0]?.trim();
     if (beforeColon && beforeColon.length >= 3) values.push(beforeColon);
+    const beforeDash = cleaned.split(/\s+[-–—]\s+/u)[0]?.trim();
+    if (beforeDash && beforeDash.length >= 3) values.push(beforeDash);
     return dedupeVariants(values);
   };
 
@@ -385,7 +396,11 @@ export default defineBackground(() => {
         );
         if (!exactMatch && bestSim < 0.65) continue;
 
-        const years = (entity.claims?.P577 ?? [])
+        const dateClaims = [
+          ...(entity.claims?.P577 ?? []),
+          ...(entity.claims?.P580 ?? []),
+        ];
+        const years = dateClaims
           .map((claim) => {
             const releaseValue = claim.mainsnak?.datavalue?.value;
             const releaseDate =
@@ -507,6 +522,9 @@ export default defineBackground(() => {
     if (srIds.length === 0 && validReqYear !== undefined) {
       srIds = await runCirrusSearch(`${cleanQuery} haswbstatement:P31=Q11424`);
     }
+    if (srIds.length === 0) {
+      srIds = await runCirrusSearch(`${cleanQuery} haswbstatement:P6127`);
+    }
 
     const srBest = scoreEntities(await fetchEntities(srIds));
     if (srBest && (!wbBest || srBest.score > wbBest.score)) {
@@ -570,11 +588,13 @@ export default defineBackground(() => {
         ]);
         return Promise.resolve(result);
       }
+      const cleanedPayloadTitle = cleanTitle(payload.title) || payload.title;
       const effectivePayload: RatingRequest = {
         ...payload,
+        title: cleanedPayloadTitle,
       };
 
-      const cacheKey = `${normalize(payload.title)}|${effectivePayload.year ?? ''}`;
+      const cacheKey = `${normalize(effectivePayload.title)}|${effectivePayload.year ?? ''}`;
       const cachedBeforeLoad = memoryCache.get(cacheKey);
       const cached = cachedBeforeLoad
         ? getCachedResponse(cacheKey)
@@ -607,7 +627,7 @@ export default defineBackground(() => {
         let metadata: MediaMetadata | undefined;
         try {
           metadata = await resolveMediaMetadata(
-            payload.title,
+            effectivePayload.title,
             effectivePayload.year,
             effectivePayload.mediaType,
           );
@@ -629,9 +649,9 @@ export default defineBackground(() => {
             ? [
                 metadata.englishTitle,
                 ...metadata.alternateTitles,
-                ...variants(payload.title),
+                ...variants(effectivePayload.title),
               ]
-            : variants(payload.title),
+            : variants(effectivePayload.title),
         );
         const lookupYear =
           effectivePayload.year ??
@@ -766,82 +786,103 @@ export default defineBackground(() => {
             }
           }
 
-          let slugs = validKnownYear
-            ? await fetchSearchSlugs(`${variant} ${validKnownYear}`)
-            : [];
-          if (slugs.length === 0) {
-            slugs = await fetchSearchSlugs(variant);
-          }
+          const searchQueries = validKnownYear
+            ? [`${variant} ${validKnownYear}`, variant]
+            : [variant];
 
           let bestCandidate:
             | { rating: number; url: string; score: number }
             | undefined;
 
-          for (const slug of slugs.slice(0, 6)) {
-            const url = `https://letterboxd.com/film/${slug}/`;
-            if (checkedUrls.has(url)) continue;
-            checkedUrls.add(url);
-            try {
-              const pageResponse = await scheduleLetterboxd(() =>
-                fetch(url, { headers: { Accept: 'text/html' } }),
-              );
-              if (!pageResponse.ok) {
-                if (
-                  pageResponse.status === 403 ||
-                  pageResponse.status === 429 ||
-                  pageResponse.status >= 500
-                ) {
-                  networkFailed = true;
-                  reasons.push(
-                    `Candidate ${url} returned HTTP ${pageResponse.status}`,
-                  );
-                }
-                continue;
-              }
-              const pageHtml = await pageResponse.text();
+          for (const searchQuery of searchQueries) {
+            const slugs = await fetchSearchSlugs(searchQuery);
 
-              const candidateYear = extractPageYear(pageHtml);
-              const candidateTitle = extractTitle(pageHtml) ?? '';
-              const titleScore = Math.max(
-                0,
-                ...lookupVariants.map((lookupTitle) =>
-                  titleSimilarity(candidateTitle, lookupTitle),
-                ),
-              );
-              const yearOk = yearMatchesCandidate(candidateYear);
-              if (!yearOk || titleScore < 0.55) {
-                reasons.push(
-                  `Rejected ${url}: title="${candidateTitle || 'unknown'}", year=${candidateYear ?? 'unknown'}, score=${titleScore.toFixed(2)}`,
+            for (const slug of slugs.slice(0, 6)) {
+              const url = `https://letterboxd.com/film/${slug}/`;
+              if (checkedUrls.has(url)) continue;
+              checkedUrls.add(url);
+              try {
+                const pageResponse = await scheduleLetterboxd(() =>
+                  fetch(url, { headers: { Accept: 'text/html' } }),
                 );
-                continue;
-              }
+                if (!pageResponse.ok) {
+                  if (
+                    pageResponse.status === 403 ||
+                    pageResponse.status === 429 ||
+                    pageResponse.status >= 500
+                  ) {
+                    networkFailed = true;
+                    reasons.push(
+                      `Candidate ${url} returned HTTP ${pageResponse.status}`,
+                    );
+                  }
+                  continue;
+                }
+                const pageHtml = await pageResponse.text();
 
-              const rating = extractPageRating(pageHtml);
-              if (rating !== undefined) {
-                const exactYearBonus =
-                  validKnownYear !== undefined && candidateYear === validKnownYear
-                    ? 0.25
-                    : 0;
-                const totalScore = titleScore + exactYearBonus;
+                const candidateYear = extractPageYear(pageHtml);
+                const candidateTitle = extractTitle(pageHtml) ?? '';
+                const normCandidate = normalize(candidateTitle);
+                let titleScore = Math.max(
+                  0,
+                  ...lookupVariants.map((lookupTitle) =>
+                    titleSimilarity(candidateTitle, lookupTitle),
+                  ),
+                );
+                const yearOk = yearMatchesCandidate(candidateYear);
                 if (
-                  titleScore >= 0.9 &&
-                  (validKnownYear === undefined || candidateYear === validKnownYear)
+                  titleScore < 0.6 &&
+                  validKnownYear !== undefined &&
+                  candidateYear !== undefined &&
+                  Math.abs(candidateYear - validKnownYear) <= 1 &&
+                  lookupVariants.some((lookupTitle) => {
+                    const normLookup = normalize(lookupTitle);
+                    return (
+                      normLookup.length >= 4 &&
+                      normCandidate.length >= 4 &&
+                      (normCandidate.startsWith(`${normLookup} `) ||
+                        normLookup.startsWith(`${normCandidate} `))
+                    );
+                  })
                 ) {
-                  const response: RatingResponse = { found: true, rating, url };
-                  setCachedResponse(cacheKey, response);
-                  describeLookup(payload, response, reasons);
-                  return response;
+                  titleScore = 0.6;
                 }
-                if (!bestCandidate || totalScore > bestCandidate.score) {
-                  bestCandidate = { rating, url, score: totalScore };
+                if (!yearOk || titleScore < 0.55) {
+                  reasons.push(
+                    `Rejected ${url}: title="${candidateTitle || 'unknown'}", year=${candidateYear ?? 'unknown'}, score=${titleScore.toFixed(2)}`,
+                  );
+                  continue;
                 }
+
+                const rating = extractPageRating(pageHtml);
+                if (rating !== undefined) {
+                  const exactYearBonus =
+                    validKnownYear !== undefined && candidateYear === validKnownYear
+                      ? 0.25
+                      : 0;
+                  const totalScore = titleScore + exactYearBonus;
+                  if (
+                    titleScore >= 0.9 &&
+                    (validKnownYear === undefined || candidateYear === validKnownYear)
+                  ) {
+                    const response: RatingResponse = { found: true, rating, url };
+                    setCachedResponse(cacheKey, response);
+                    describeLookup(payload, response, reasons);
+                    return response;
+                  }
+                  if (!bestCandidate || totalScore > bestCandidate.score) {
+                    bestCandidate = { rating, url, score: totalScore };
+                  }
+                }
+              } catch (error) {
+                networkFailed = true;
+                reasons.push(
+                  `Candidate ${url} failed: ${error instanceof Error ? error.message : String(error)}`,
+                );
               }
-            } catch (error) {
-              networkFailed = true;
-              reasons.push(
-                `Candidate ${url} failed: ${error instanceof Error ? error.message : String(error)}`,
-              );
             }
+
+            if (bestCandidate) break;
           }
 
           if (bestCandidate) {
