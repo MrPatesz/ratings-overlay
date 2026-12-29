@@ -19,7 +19,7 @@ export default defineBackground(() => {
 
   type CacheEntry = {
     response: ResolvedRatingResponse;
-    expiresAt: number;
+    expiresAt: number | null;
   };
 
   const CACHE_STORAGE_KEY = 'letterboxd-rating-cache-v9';
@@ -87,6 +87,12 @@ export default defineBackground(() => {
     'Q526877', // web series
   ]);
 
+  const isCacheEntryExpired = (entry: CacheEntry, now: number) =>
+    typeof entry.expiresAt === 'number' && entry.expiresAt <= now;
+
+  const isPermanentCacheYear = (year: number | undefined) =>
+    year !== undefined && new Date().getFullYear() - year >= 2;
+
   const persistentCachePromise = (async () => {
     const stored = await browser.storage.local.get(CACHE_STORAGE_KEY);
     const entries =
@@ -94,7 +100,7 @@ export default defineBackground(() => {
     const now = Date.now();
 
     for (const [key, entry] of Object.entries(entries)) {
-      if (entry.expiresAt > now && entry.response?.status === 'found') {
+      if (!isCacheEntryExpired(entry, now) && entry.response?.status === 'found') {
         memoryCache.set(key, entry);
       }
     }
@@ -103,7 +109,7 @@ export default defineBackground(() => {
   const persistCache = async () => {
     const now = Date.now();
     for (const [key, entry] of memoryCache) {
-      if (entry.expiresAt <= now) memoryCache.delete(key);
+      if (isCacheEntryExpired(entry, now)) memoryCache.delete(key);
     }
     const entries = Object.fromEntries(memoryCache);
     await browser.storage.local.set({ [CACHE_STORAGE_KEY]: entries });
@@ -114,7 +120,7 @@ export default defineBackground(() => {
   ): ResolvedRatingResponse | undefined => {
     const entry = memoryCache.get(key);
     if (!entry) return undefined;
-    if (entry.expiresAt <= Date.now()) {
+    if (isCacheEntryExpired(entry, Date.now())) {
       memoryCache.delete(key);
       void persistCache();
       return undefined;
@@ -122,11 +128,17 @@ export default defineBackground(() => {
     return entry.response.status === 'found' ? entry.response : undefined;
   };
 
-  const setCachedResponse = (key: string, response: RatingResponse) => {
+  const setCachedResponse = (
+    key: string,
+    response: RatingResponse,
+    releaseYear?: number,
+  ) => {
     if (response.status !== 'found') return;
     memoryCache.set(key, {
       response,
-      expiresAt: Date.now() + CACHE_TTL_MS,
+      expiresAt: isPermanentCacheYear(releaseYear)
+        ? null
+        : Date.now() + CACHE_TTL_MS,
     });
     void persistCache();
   };
@@ -789,7 +801,11 @@ export default defineBackground(() => {
                     rating,
                     url: directUrl,
                   };
-                  setCachedResponse(cacheKey, response);
+                  setCachedResponse(
+                    cacheKey,
+                    response,
+                    candidateYear ?? validKnownYear,
+                  );
                   describeLookup(payload, response, reasons);
                   return response;
                 }
@@ -888,7 +904,7 @@ export default defineBackground(() => {
             : [variant];
 
           let bestCandidate:
-            | { rating: number; url: string; score: number }
+            | { rating: number; url: string; score: number; year?: number }
             | undefined;
 
           for (const searchQuery of searchQueries) {
@@ -985,12 +1001,21 @@ export default defineBackground(() => {
                       rating,
                       url,
                     };
-                    setCachedResponse(cacheKey, response);
+                    setCachedResponse(
+                      cacheKey,
+                      response,
+                      candidateYear ?? validKnownYear,
+                    );
                     describeLookup(payload, response, reasons);
                     return response;
                   }
                   if (!bestCandidate || totalScore > bestCandidate.score) {
-                    bestCandidate = { rating, url, score: totalScore };
+                    bestCandidate = {
+                      rating,
+                      url,
+                      score: totalScore,
+                      year: candidateYear ?? validKnownYear,
+                    };
                   }
                 }
               } catch (error) {
@@ -1010,7 +1035,11 @@ export default defineBackground(() => {
               rating: bestCandidate.rating,
               url: bestCandidate.url,
             };
-            setCachedResponse(cacheKey, response);
+            setCachedResponse(
+              cacheKey,
+              response,
+              bestCandidate.year ?? validKnownYear,
+            );
             describeLookup(payload, response, reasons);
             return response;
           }
