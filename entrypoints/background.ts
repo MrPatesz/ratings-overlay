@@ -197,25 +197,105 @@ export default defineBackground(() => {
     return histogramContext ? Number(histogramContext[1]) : undefined;
   };
 
+  const decodeHtmlEntities = (value: string) =>
+    value
+      .replace(/&amp;/giu, '&')
+      .replace(/&apos;/giu, "'")
+      .replace(/&quot;/giu, '"')
+      .replace(/&nbsp;/giu, ' ')
+      .replace(/&lt;/giu, '<')
+      .replace(/&gt;/giu, '>')
+      .replace(/&#x([0-9a-f]+);/giu, (_, hex: string) =>
+        String.fromCodePoint(Number.parseInt(hex, 16)),
+      )
+      .replace(/&#(\d+);/gu, (_, dec: string) =>
+        String.fromCodePoint(Number.parseInt(dec, 10)),
+      );
+
   const extractTitle = (html: string) => {
     const match =
       html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/iu) ??
       html.match(/<meta[^>]+name=["']twitter:title["'][^>]+content=["']([^"']+)["']/iu);
-    return match?.[1]
-      ?.replace(/&amp;/giu, '&')
-      .replace(/&#(?:x27|39);/giu, "'")
-      .replace(/&(?:quot|#34);/giu, '"')
+    if (!match?.[1]) return undefined;
+    return decodeHtmlEntities(match[1])
       .replace(/\s+\(\d{4}\)\s*$/, '')
       .trim();
   };
 
-  const matchesTitle = (pageTitle: string | undefined, requestedTitle: string) => {
-    if (!pageTitle) return true;
-    const page = normalize(pageTitle);
+  type PageTitles = {
+    primary?: string;
+    original?: string;
+    altParts: string[];
+  };
+
+  const extractPageTitles = (html: string): PageTitles => {
+    const primary = extractTitle(html);
+
+    const origMatch = html.match(
+      /class=["'][^"']*originalname[^"']*["'][^>]*>([\s\S]*?)<\/h[1-6]>/iu,
+    );
+    const original = origMatch?.[1]
+      ? decodeHtmlEntities(origMatch[1].replace(/<[^>]+>/gu, '')).trim() || undefined
+      : undefined;
+
+    const altMatch = html.match(
+      /Alternative Titles\s*<\/span>\s*<\/h3>\s*<div[^>]*>\s*<p[^>]*>([\s\S]*?)<\/p>/iu,
+    );
+    const altParts = altMatch?.[1]
+      ? decodeHtmlEntities(altMatch[1].replace(/<[^>]+>/gu, ''))
+          .split(',')
+          .map((part) => part.trim())
+          .filter(Boolean)
+      : [];
+
+    return { primary, original, altParts };
+  };
+
+  const bestPageTitleSimilarity = (
+    pageTitles: PageTitles,
+    requestedTitle: string,
+  ): number => {
+    let best = 0;
+    const check = (candidate: string | undefined) => {
+      if (!candidate) return;
+      const score = titleSimilarity(candidate, requestedTitle);
+      if (score > best) best = score;
+    };
+
+    check(pageTitles.primary);
+    check(pageTitles.original);
+
+    const { altParts } = pageTitles;
+    if (altParts.length > 0 && best < 1) {
+      for (const part of altParts) {
+        check(part);
+        if (best >= 1) return best;
+      }
+      // Rejoin adjacent comma-split parts so titles containing commas (e.g. "Te, én és ő") still match.
+      const maxWindow = Math.min(
+        altParts.length,
+        Math.max(2, (requestedTitle.match(/,/gu)?.length ?? 0) + 1),
+      );
+      for (let windowLen = 2; windowLen <= maxWindow; windowLen++) {
+        for (let i = 0; i <= altParts.length - windowLen; i++) {
+          check(altParts.slice(i, i + windowLen).join(', '));
+          if (best >= 1) return best;
+        }
+      }
+    }
+
+    return best;
+  };
+
+  const matchesPageTitles = (pageTitles: PageTitles, requestedTitle: string) => {
+    const hasAnyTitle =
+      Boolean(pageTitles.primary) ||
+      Boolean(pageTitles.original) ||
+      pageTitles.altParts.length > 0;
+    if (!hasAnyTitle) return true;
     const wanted = normalize(requestedTitle);
-    if (!page || !wanted) return true;
-    if (page === wanted) return true;
-    return titleSimilarity(page, wanted) >= 0.75;
+    if (!wanted) return true;
+    return bestPageTitleSimilarity(pageTitles, requestedTitle) >= 0.75;
   };
 
   const titleSimilarity = (a: string, b: string): number => {
@@ -693,12 +773,13 @@ export default defineBackground(() => {
             if (directResponse.ok) {
               const directHtml = await directResponse.text();
               const candidateYear = extractPageYear(directHtml);
-              const candidateTitle = extractTitle(directHtml);
+              const candidateTitles = extractPageTitles(directHtml);
+              const candidateTitle = candidateTitles.primary;
               const yearOk = yearMatchesCandidate(candidateYear);
               const titleOk =
                 trustedSlug ||
                 lookupVariants.some((variant) =>
-                  matchesTitle(candidateTitle, variant),
+                  matchesPageTitles(candidateTitles, variant),
                 );
               if (yearOk && titleOk) {
                 const rating = extractPageRating(directHtml);
@@ -712,6 +793,9 @@ export default defineBackground(() => {
                   describeLookup(payload, response, reasons);
                   return response;
                 }
+                reasons.push(
+                  `Matched direct ${directUrl} (title="${candidateTitle || 'unknown'}", year=${candidateYear ?? 'unknown'}) but no average rating found`,
+                );
               } else {
                 reasons.push(
                   `Rejected direct ${directUrl}: title="${candidateTitle || 'unknown'}", year=${candidateYear ?? 'unknown'}`,
@@ -834,12 +918,12 @@ export default defineBackground(() => {
                 const pageHtml = await pageResponse.text();
 
                 const candidateYear = extractPageYear(pageHtml);
-                const candidateTitle = extractTitle(pageHtml) ?? '';
-                const normCandidate = normalize(candidateTitle);
+                const candidateTitles = extractPageTitles(pageHtml);
+                const candidateTitle = candidateTitles.primary ?? '';
                 let titleScore = Math.max(
                   0,
                   ...lookupVariants.map((lookupTitle) =>
-                    titleSimilarity(candidateTitle, lookupTitle),
+                    bestPageTitleSimilarity(candidateTitles, lookupTitle),
                   ),
                 );
                 const yearOk = yearMatchesCandidate(candidateYear);
@@ -847,18 +931,31 @@ export default defineBackground(() => {
                   titleScore < 0.6 &&
                   validKnownYear !== undefined &&
                   candidateYear !== undefined &&
-                  Math.abs(candidateYear - validKnownYear) <= 1 &&
-                  lookupVariants.some((lookupTitle) => {
-                    const normLookup = normalize(lookupTitle);
-                    return (
-                      normLookup.length >= 4 &&
-                      normCandidate.length >= 4 &&
-                      (normCandidate.startsWith(`${normLookup} `) ||
-                        normLookup.startsWith(`${normCandidate} `))
-                    );
-                  })
+                  Math.abs(candidateYear - validKnownYear) <= 1
                 ) {
-                  titleScore = 0.6;
+                  const normCandidates = [
+                    candidateTitles.primary,
+                    candidateTitles.original,
+                    ...candidateTitles.altParts,
+                  ]
+                    .filter((value): value is string => Boolean(value))
+                    .map((value) => normalize(value))
+                    .filter((value) => value.length >= 4);
+                  if (
+                    lookupVariants.some((lookupTitle) => {
+                      const normLookup = normalize(lookupTitle);
+                      return (
+                        normLookup.length >= 4 &&
+                        normCandidates.some(
+                          (normCandidate) =>
+                            normCandidate.startsWith(`${normLookup} `) ||
+                            normLookup.startsWith(`${normCandidate} `),
+                        )
+                      );
+                    })
+                  ) {
+                    titleScore = 0.6;
+                  }
                 }
                 if (!yearOk || titleScore < 0.55) {
                   reasons.push(
@@ -868,6 +965,11 @@ export default defineBackground(() => {
                 }
 
                 const rating = extractPageRating(pageHtml);
+                if (rating === undefined) {
+                  reasons.push(
+                    `Matched ${url} (title="${candidateTitle || 'unknown'}", year=${candidateYear ?? 'unknown'}) but no average rating found`,
+                  );
+                }
                 if (rating !== undefined) {
                   const exactYearBonus =
                     validKnownYear !== undefined && candidateYear === validKnownYear
