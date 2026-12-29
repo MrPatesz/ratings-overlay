@@ -1,13 +1,16 @@
 {
   "name": "letterboxd-ratings-overlay",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Shows Letterboxd average ratings on HBO Max and Disney+ posters.",
   "type": "module",
   "scripts": {
     "dev": "wxt",
+    "dev:edge": "wxt -b edge",
     "build": "wxt build",
+    "build:edge": "wxt build -b edge",
     "zip": "wxt zip",
+    "zip:edge": "wxt zip -b edge",
     "compile": "tsc --noEmit",
     "postinstall": "wxt prepare"
   },

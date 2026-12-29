@@ -14,7 +14,20 @@ npm run dev
 ## Production build
 
 ```sh
-npm run build
+npm run build:edge
 ```
 
-Load `.output/chrome-mv3` as an unpacked extension in Microsoft Edge.
+Load `.output/edge-mv3` as an unpacked extension in Microsoft Edge.
+
+## Release for Microsoft Edge Add-ons
+
+```sh
+npm run zip:edge
+```
+
+This creates `.output/letterboxd-ratings-overlay-<version>-edge.zip`, ready to upload in Microsoft Partner Center:
+
+1. Upload the generated `.zip` under **Packages**.
+2. Upload `store/logo-300x300.png` as the required 300×300 store logo under **Store listings**.
+3. Optionally set **Visibility** to **Hidden** if you only want to install it via direct link.
+4. Use [PRIVACY.md](./PRIVACY.md) as the privacy policy URL if requested.
