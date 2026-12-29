@@ -59,30 +59,50 @@ export default defineContentScript({
 
     const disneyRawMeta = (root: HTMLElement) =>
       stripBrowserMarks(
-        root.querySelector<HTMLElement>('a[aria-label]')?.getAttribute('aria-label') ??
-          root.getAttribute('aria-label') ??
-          root.querySelector<HTMLImageElement>('img[alt]')?.alt ??
-          '',
+        [
+          root.querySelector<HTMLElement>('a[aria-label]')?.getAttribute('aria-label'),
+          root.getAttribute('aria-label'),
+          root.querySelector<HTMLImageElement>('img[alt]')?.alt,
+        ]
+          .filter(Boolean)
+          .join(' '),
       );
 
     const isDisneyNonMedia = (root: HTMLElement) => {
       const href =
         root.querySelector<HTMLAnchorElement>('a[href]')?.getAttribute('href') ?? '';
-      if (/\/(?:playlists?|collections?|franchise|brand)(?:\/|\?|$)/iu.test(href)) {
+      if (
+        /\/(?:playlists?|collections?|franchise|brand|hub|genre|explore)(?:\/|-|\?|$)/iu.test(
+          href,
+        ) ||
+        /^\/(?:[a-z]{2}-[a-z]{2}\/)?browse\/(?!entity-)/iu.test(href)
+      ) {
         return true;
       }
       const meta = disneyRawMeta(root);
-      return (
+      if (
         /(?:Korhatár-besorolás|Content rating|Rated)\s*:?.*?\b(?:Lejátszási lista|Playlist)\b/iu.test(
           meta,
-        ) || /(?:^|[.•|]\s*)(?:Lejátszási lista|Playlist)\s*\.?$/iu.test(meta)
-      );
+        ) ||
+        /(?:^|[.•|]\s*)(?:Lejátszási lista|Playlist)\s*\.?$/iu.test(meta)
+      ) {
+        return true;
+      }
+      if (
+        !extractYear(meta) &&
+        /^(?:Minden gyűjtemény|Darálandó sorozatok|Díjátadószezon|Európában készült|Vígjátékok|Vígjátékfilmek|Dráma|Thriller|Sci-fi|ESPN|Marvel Comics\b.*|Így telt a \d{4}-(?:es|as|os|ös) éved)$/iu.test(
+          meta,
+        )
+      ) {
+        return true;
+      }
+      return false;
     };
 
     const cleanDisneyTitle = (raw: string) => {
       let cleaned = stripBrowserMarks(raw)
         .replace(
-          /\s+(?:Korhatár-besorolás|Bemutatás éve|Műfaj|Ha ezt választod|műsor részletei|Content rating|Release year|Select for details|Rated\s+(?:TV-[A-Z0-9]+|PG-13|PG|NC-17|\d+\+))\b.*$/iu,
+          /\s+(?:Korhatár-besorolás|Bemutatás éve|Műfaj|Ha ezt választod|műsor részletei|Content rating|Release year|Select for details|Rated\s+(?:TV-[A-Z0-9]+|PG-13|PG|NC-17|\d+\+)|Már\s+elérhető\s+(?:az\s+új|a\s+\d+\.)\s+évad|Már\s+minden\s+rész\s+elérhető|Minden\s+rész\s+elérhető|Új\s+rész\s+minden|Minden\s+\p{L}+\s+új\s+rész|Nézd\s+meg\s+a\s+teljes\s+sorozatot|Új\s+(?:[\p{L}\s-]{0,40}?)?(?:doku|anime)?sorozat|\d+\.\s*(?:évad|season)\s+\d+\.\s*(?:rész|epizód|episode)|New\s+season\s+now\s+streaming|New\s+episode\s+every|All\s+episodes\s+(?:now\s+)?streaming|Watch\s+the\s+complete\s+series)(?![\p{L}\p{N}]).*$/iu,
           '',
         )
         .trim();
@@ -163,6 +183,9 @@ export default defineContentScript({
           meta,
         ) ||
         /(?<![\p{L}\p{N}])(?:Új\s+(?:rész(?:ek)?|évad|sorozat)(?:\s+jelvénye)?|New\s+(?:episodes?|season|series)(?:\s+badge)?)(?![\p{L}\p{N}])/iu.test(
+          meta,
+        ) ||
+        /(?<![\p{L}\p{N}])(?:Már\s+elérhető\s+(?:az\s+új|a\s+\d+\.)\s+évad|Már\s+minden\s+rész\s+elérhető|Minden\s+rész\s+elérhető|Új\s+rész\s+minden|Minden\s+\p{L}+\s+új\s+rész|Nézd\s+meg\s+a\s+teljes\s+sorozatot|Új\s+(?:[\p{L}\s-]{0,40}?)?(?:doku|anime)?sorozat|\d+\.\s*(?:évad|season)\s+\d+\.\s*(?:rész|epizód|episode)|New\s+season\s+now\s+streaming|New\s+episode\s+every|All\s+episodes\s+(?:now\s+)?streaming|Watch\s+the\s+complete\s+series)(?![\p{L}\p{N}])/iu.test(
           meta,
         )
       ) {

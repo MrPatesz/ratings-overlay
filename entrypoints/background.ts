@@ -182,10 +182,20 @@ export default defineBackground(() => {
   const variants = (title: string) => {
     const cleaned = cleanTitle(title);
     const values = [cleaned];
+    if (cleaned.includes(' / ')) {
+      for (const part of cleaned.split(/\s+\/\s+/u)) {
+        const trimmed = part.trim();
+        if (trimmed.length >= 3) values.push(trimmed);
+      }
+    }
     const beforeColon = cleaned.split(':')[0]?.trim();
     if (beforeColon && beforeColon.length >= 3) values.push(beforeColon);
     const beforeDash = cleaned.split(/\s+[-–—]\s+/u)[0]?.trim();
     if (beforeDash && beforeDash.length >= 3) values.push(beforeDash);
+    const commaIdx = cleaned.indexOf(', ');
+    if (commaIdx >= 4 && cleaned.length - commaIdx - 2 >= 15) {
+      values.push(cleaned.slice(0, commaIdx).trim());
+    }
     return dedupeVariants(values);
   };
 
@@ -438,7 +448,9 @@ export default defineBackground(() => {
 
     const scoreEntities = (
       items: Array<{ id: string; entity: WikidataEntity }>,
+      compareTitle = title,
     ): (MediaMetadata & { score: number }) | undefined => {
+      const compareNorm = normalize(compareTitle);
       let bestFilm: (MediaMetadata & { score: number }) | undefined;
       let bestSeries: (MediaMetadata & { score: number }) | undefined;
 
@@ -476,10 +488,10 @@ export default defineBackground(() => {
           ...(entity.aliases?.mul ?? []).map((alias) => alias.value),
         ].filter((value): value is string => Boolean(value));
 
-        const exactMatch = entityTitles.some((t) => normalize(t) === normTitle);
+        const exactMatch = entityTitles.some((t) => normalize(t) === compareNorm);
         const bestSim = Math.max(
           0,
-          ...entityTitles.map((t) => titleSimilarity(t, title)),
+          ...entityTitles.map((t) => titleSimilarity(t, compareTitle)),
         );
         if (!exactMatch && bestSim < 0.65) continue;
 
@@ -574,7 +586,14 @@ export default defineBackground(() => {
       validReqYear === undefined ||
       !wbBest?.years?.length ||
       wbBest.years.some((y) => Math.abs(y - validReqYear) <= 1);
-    if (wbBest && wbBest.kind === 'film' && wbYearSatisfied) {
+    if (
+      wbBest &&
+      wbYearSatisfied &&
+      (wbBest.kind === 'film' ||
+        (wbBest.kind === 'series' &&
+          expectedMediaType !== 'film' &&
+          wbBest.score >= 80))
+    ) {
       return wbBest;
     }
 
@@ -612,12 +631,53 @@ export default defineBackground(() => {
     if (srIds.length === 0) {
       srIds = await runCirrusSearch(`${cleanQuery} haswbstatement:P6127`);
     }
+    if (srIds.length === 0 && expectedMediaType !== 'film') {
+      srIds = await runCirrusSearch(`${cleanQuery} haswbstatement:P31=Q5398426`);
+    }
 
     const srBest = scoreEntities(await fetchEntities(srIds));
     if (srBest && (!wbBest || srBest.score > wbBest.score)) {
       return srBest;
     }
-    return wbBest;
+    if (wbBest) return wbBest;
+
+    for (const fallbackVariant of variants(title).slice(1, 3)) {
+      const fallbackUrl =
+        'https://www.wikidata.org/w/api.php?' +
+        new URLSearchParams({
+          action: 'wbsearchentities',
+          search: fallbackVariant,
+          language: 'hu',
+          uselang: 'hu',
+          limit: '5',
+          format: 'json',
+          origin: '*',
+        });
+      const fallbackSearch = await fetchWikidataJson<{
+        search?: Array<{ id?: string }>;
+      }>(fallbackUrl);
+      const fallbackIds = (fallbackSearch?.search ?? [])
+        .map((item) => item.id)
+        .filter((id): id is string => Boolean(id));
+      if (fallbackIds.length === 0) continue;
+      const fallbackNorm = normalize(fallbackVariant);
+      const fallbackEntities = await fetchEntities(fallbackIds);
+      const matched = fallbackEntities.filter(({ entity }) => {
+        const labels = [
+          entity.labels?.hu?.value,
+          entity.labels?.en?.value,
+          entity.labels?.mul?.value,
+          ...(entity.aliases?.hu ?? []).map((a) => a.value),
+          ...(entity.aliases?.en ?? []).map((a) => a.value),
+        ].filter((v): v is string => Boolean(v));
+        return labels.some((l) => normalize(l) === fallbackNorm);
+      });
+      if (matched.length > 0) {
+        const prevBest = scoreEntities(matched, fallbackVariant);
+        if (prevBest) return prevBest;
+      }
+    }
+    return undefined;
   };
 
   const toSlug = (title: string) =>
