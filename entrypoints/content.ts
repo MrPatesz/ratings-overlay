@@ -57,25 +57,120 @@ export default defineContentScript({
       );
     };
 
-    const disneyTitle = (root: HTMLElement) => {
-      const img = root.querySelector<HTMLImageElement>('img[alt]');
-      if (img?.alt) return stripBrowserMarks(img.alt);
-      const ariaTitle = root.querySelector<HTMLElement>('a[aria-label]')?.getAttribute('aria-label');
-      return stripBrowserMarks(
-        ariaTitle?.replace(/\s+(?:Ha ezt választod|műsor részletei).*$/iu, '') ?? '',
+    const disneyRawMeta = (root: HTMLElement) =>
+      stripBrowserMarks(
+        root.querySelector<HTMLElement>('a[aria-label]')?.getAttribute('aria-label') ??
+          root.getAttribute('aria-label') ??
+          root.querySelector<HTMLImageElement>('img[alt]')?.alt ??
+          '',
       );
+
+    const isDisneyNonMedia = (root: HTMLElement) => {
+      const href =
+        root.querySelector<HTMLAnchorElement>('a[href]')?.getAttribute('href') ?? '';
+      if (/\/(?:playlists?|collections?|franchise|brand)(?:\/|\?|$)/iu.test(href)) {
+        return true;
+      }
+      const meta = disneyRawMeta(root);
+      return (
+        /(?:Korhatár-besorolás|Content rating|Rated)\s*:?.*?\b(?:Lejátszási lista|Playlist)\b/iu.test(
+          meta,
+        ) || /(?:^|[.•|]\s*)(?:Lejátszási lista|Playlist)\s*\.?$/iu.test(meta)
+      );
+    };
+
+    const cleanDisneyTitle = (raw: string) => {
+      let cleaned = stripBrowserMarks(raw)
+        .replace(
+          /\s+(?:Korhatár-besorolás|Bemutatás éve|Műfaj|Ha ezt választod|műsor részletei|Content rating|Release year|Select for details|Rated\s+(?:TV-[A-Z0-9]+|PG-13|PG|NC-17|\d+\+))\b.*$/iu,
+          '',
+        )
+        .trim();
+
+      const prefixPatterns = [
+        /^(?:[1-9]\d?)\.\s+/u,
+        /^(?:Disney\+?|Hulu|Star|FX|ESPN|National\s+Geographic)\s+(?:Original(?:\s+(?:Series|Movie|Film))?|Generic|eredeti(?:\s+(?:sorozat|film))?)\s+/iu,
+        /^(?:Új\s+(?:rész(?:ek)?|évad|sorozat|film)(?:\s+jelvénye)?|New\s+(?:episodes?|season|series|movie)(?:\s+badge)?|Hamarosan|Coming\s+Soon)\s+/iu,
+        /^(?:(?:A|Az|The)\s+)?(?:Marvel\s+(?:Studios|Television)|Disney\+?|Pixar|Lucasfilm|National\s+Geographic|Searchlight\s+Pictures|20th\s+Century\s+Studios|FX|Hulu)\s+(?:bemutatja|presents|Special\s+Presentation)\s*[-–—:]\s*/iu,
+      ];
+
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const pattern of prefixPatterns) {
+          const next = cleaned.replace(pattern, '').trim();
+          if (next && next !== cleaned) {
+            cleaned = next;
+            changed = true;
+          }
+        }
+      }
+
+      return stripBrowserMarks(cleaned);
+    };
+
+    const disneyTitle = (root: HTMLElement) => {
+      if (isDisneyNonMedia(root)) return '';
+      const img = root.querySelector<HTMLImageElement>('img[alt]');
+      if (img?.alt) {
+        const cleanedAlt = cleanDisneyTitle(img.alt);
+        if (cleanedAlt) return cleanedAlt;
+      }
+      const ariaTitle =
+        root.querySelector<HTMLElement>('a[aria-label]')?.getAttribute('aria-label') ??
+        root.getAttribute('aria-label') ??
+        '';
+      return cleanDisneyTitle(ariaTitle);
     };
 
     const extractYear = (value: string | null | undefined): string | undefined => {
       if (!value) return undefined;
       const explicit = value.match(
-        /(?:A készítés éve|Release year|Megjelenés(?:i év)?|Year)\s*:?\s*(19\d{2}|20\d{2})\b/iu,
+        /(?:A készítés éve|Bemutatás éve|Release year|Megjelenés(?:i év)?|Year)\s*:?\s*(19\d{2}|20\d{2})\b/iu,
       );
       if (explicit) return explicit[1];
       const parenthesized = value.match(/\((19\d{2}|20\d{2})\)/u);
       if (parenthesized) return parenthesized[1];
       const separated = value.match(/[.,·•|]\s*(19\d{2}|20\d{2})\b/u);
       if (separated) return separated[1];
+      return undefined;
+    };
+
+    const disneyYear = (root: HTMLElement) => {
+      const ariaLabel =
+        root.querySelector<HTMLElement>('a[aria-label]')?.getAttribute('aria-label') ??
+        root.getAttribute('aria-label');
+      const ariaYear = extractYear(ariaLabel);
+      if (ariaYear) return ariaYear;
+      const imgAlt = root.querySelector<HTMLImageElement>('img[alt]')?.alt;
+      return extractYear(imgAlt);
+    };
+
+    const disneyMediaType = (
+      root: HTMLElement,
+    ): 'film' | 'series' | 'live' | undefined => {
+      const href =
+        root.querySelector<HTMLAnchorElement>('a[href]')?.getAttribute('href') ?? '';
+      if (/\/(?:live|events?|sports?)(?:\/|\?|$)/iu.test(href)) {
+        return 'live';
+      }
+      if (/\/series(?:\/|\?|$)/iu.test(href)) {
+        return 'series';
+      }
+      const meta = disneyRawMeta(root);
+      if (
+        /(?<![\p{L}\p{N}])(?:Disney\+?|Hulu|Star|FX|ESPN|National\s+Geographic)\s+(?:Original\s+Series|eredeti\s+sorozat)(?![\p{L}\p{N}])/iu.test(
+          meta,
+        ) ||
+        /(?<![\p{L}\p{N}])(?:Új\s+(?:rész(?:ek)?|évad|sorozat)(?:\s+jelvénye)?|New\s+(?:episodes?|season|series)(?:\s+badge)?)(?![\p{L}\p{N}])/iu.test(
+          meta,
+        )
+      ) {
+        return 'series';
+      }
+      if (/\/movies(?:\/|\?|$)/iu.test(href)) {
+        return 'film';
+      }
       return undefined;
     };
 
@@ -266,8 +361,10 @@ export default defineContentScript({
       try {
         const payload: RatingRequest = {
           title,
-          year: isHboMax ? hboYear(root) : undefined,
-          mediaType: isHboMax ? hboMediaType(root, title) : undefined,
+          year: isHboMax ? hboYear(root) : disneyYear(root),
+          mediaType: isHboMax
+            ? hboMediaType(root, title)
+            : disneyMediaType(root),
         };
         const response = (await browser.runtime.sendMessage({
           type: 'letterboxd-rating',

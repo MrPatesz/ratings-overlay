@@ -497,7 +497,7 @@ export default defineBackground(() => {
         if (validReqYear !== undefined && uniqueYears.length > 0) {
           if (uniqueYears.includes(validReqYear)) score += 80;
           else if (uniqueYears.some((y) => Math.abs(y - validReqYear) <= 1)) score += 40;
-          else score -= 120;
+          else score -= 140;
         }
 
         const englishTitle =
@@ -536,7 +536,7 @@ export default defineBackground(() => {
 
       if (bestFilm && bestFilm.score > 0) return bestFilm;
       if (expectedMediaType === 'film') return bestFilm;
-      return bestSeries;
+      return bestSeries ?? bestFilm;
     };
 
     const searchUrl =
@@ -669,7 +669,7 @@ export default defineBackground(() => {
       if (payload.mediaType === 'live') {
         const result: RatingResponse = { status: 'live' };
         describeLookup(payload, result, [
-          `HBO tile identifies "${payload.title}" as a live stream`,
+          `Tile metadata identifies "${payload.title}" as a live stream`,
         ]);
         return Promise.resolve(result);
       }
@@ -677,7 +677,7 @@ export default defineBackground(() => {
         const anchorTitle = payload.title;
         const result: RatingResponse = { status: 'series' };
         describeLookup(payload, result, [
-          `HBO poster URL identifies "${anchorTitle}" as a series`,
+          `Tile metadata identifies "${anchorTitle}" as a series`,
         ]);
         return Promise.resolve(result);
       }
