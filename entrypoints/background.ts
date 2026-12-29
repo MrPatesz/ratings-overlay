@@ -21,10 +21,70 @@ export default defineBackground(() => {
     expiresAt: number;
   };
 
-  const CACHE_STORAGE_KEY = 'letterboxd-rating-cache-v7';
+  const CACHE_STORAGE_KEY = 'letterboxd-rating-cache-v8';
   const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
   const memoryCache = new Map<string, CacheEntry>();
   const inflight = new Map<string, Promise<RatingResponse>>();
+
+  const createRateLimiter = (maxConcurrent: number, minDelayMs: number) => {
+    let active = 0;
+    let lastStart = 0;
+    const queue: Array<() => void> = [];
+
+    const drain = () => {
+      if (active >= maxConcurrent || queue.length === 0) return;
+      const now = Date.now();
+      const wait = Math.max(0, lastStart + minDelayMs - now);
+      if (wait > 0) {
+        setTimeout(drain, wait);
+        return;
+      }
+      const next = queue.shift();
+      if (!next) return;
+      active++;
+      lastStart = Date.now();
+      next();
+    };
+
+    return <T>(task: () => Promise<T>): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        queue.push(() => {
+          task()
+            .then(resolve, reject)
+            .finally(() => {
+              active--;
+              drain();
+            });
+        });
+        drain();
+      });
+  };
+
+  const scheduleWikidata = createRateLimiter(2, 200);
+  const scheduleLetterboxd = createRateLimiter(3, 100);
+
+  const FILM_CLASSES = new Set([
+    'Q11424', // film
+    'Q24869', // feature film
+    'Q24862', // short film
+    'Q202866', // animated film
+    'Q29168811', // animated feature film
+    'Q93204', // documentary film
+    'Q506240', // television film
+    'Q226730', // silent film
+    'Q20650540', // anime film
+    'Q1261214', // direct-to-video film
+  ]);
+
+  const SERIES_CLASSES = new Set([
+    'Q5398426', // television series
+    'Q15416', // television program
+    'Q1259759', // miniseries
+    'Q581714', // animated television series
+    'Q117467246', // animated television series
+    'Q63952888', // anime television series
+    'Q526877', // web series
+  ]);
 
   const persistentCachePromise = (async () => {
     const stored = await browser.storage.local.get(CACHE_STORAGE_KEY);
@@ -80,21 +140,35 @@ export default defineBackground(() => {
     value
       .normalize('NFKD')
       .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[-:]/g, ' ')
+      .replace(/[-–—:]/g, ' ')
       .replace(/[^\p{L}\p{N}\s]/gu, ' ')
       .replace(/\s+/g, ' ')
       .trim()
       .toLowerCase();
 
+  const dedupeVariants = (titles: string[]) => {
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const raw of titles) {
+      const cleaned = raw.trim();
+      if (!cleaned) continue;
+      const key = normalize(cleaned);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      result.push(cleaned);
+    }
+    return result;
+  };
+
   const variants = (title: string) => {
     const cleaned = title
       .replace(/\s*\((?:feliratos változat|szinkronos változat|eredeti változat)\)\s*$/iu, '')
-      .replace(/\s*[:\-]\s*(?:season|évad)\s*\d+\s*$/iu, '')
+      .replace(/\s*[:\-–—]\s*(?:season|évad)\s*\d+\s*$/iu, '')
       .trim();
-    const values = [cleaned, normalize(cleaned)];
+    const values = [cleaned];
     const beforeColon = cleaned.split(':')[0]?.trim();
     if (beforeColon && beforeColon.length >= 3) values.push(beforeColon);
-    return [...new Set(values.filter(Boolean))];
+    return dedupeVariants(values);
   };
 
   const extractPageRating = (html: string): number | undefined => {
@@ -134,7 +208,8 @@ export default defineBackground(() => {
     const page = normalize(pageTitle);
     const wanted = normalize(requestedTitle);
     if (!page || !wanted) return true;
-    return page.includes(wanted) || wanted.includes(page);
+    if (page === wanted) return true;
+    return titleSimilarity(page, wanted) >= 0.75;
   };
 
   const titleSimilarity = (a: string, b: string): number => {
@@ -185,13 +260,195 @@ export default defineBackground(() => {
   type MediaMetadata = {
     englishTitle: string;
     alternateTitles: string[];
+    letterboxdSlug?: string;
     year?: number;
+    years?: number[];
     kind: 'film' | 'series' | 'unknown';
   };
 
+  type WikidataEntity = {
+    labels?: Record<string, { value?: string }>;
+    aliases?: Record<string, Array<{ value?: string }>>;
+    claims?: Record<string, Array<{
+      mainsnak?: {
+        datavalue?: {
+          value?: { id?: string; time?: string } | string;
+        };
+      };
+    }>>;
+  };
+
+  const fetchWikidataJson = async <T>(url: string): Promise<T | undefined> => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await scheduleWikidata(() =>
+        fetch(url, { headers: { Accept: 'application/json' } }),
+      );
+      if (response.status === 429 && attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        continue;
+      }
+      if (!response.ok) return undefined;
+      const text = await response.text();
+      if (!text.trim().startsWith('{')) {
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          continue;
+        }
+        return undefined;
+      }
+      return JSON.parse(text) as T;
+    }
+    return undefined;
+  };
+
+  const sanitizeForCirrus = (value: string) =>
+    value
+      .replace(/[-–—:/\\"]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
   const resolveMediaMetadata = async (
     title: string,
+    requestedYear?: string,
+    expectedMediaType?: 'film' | 'series',
   ): Promise<MediaMetadata | undefined> => {
+    const normTitle = normalize(title);
+    const reqYearNum = requestedYear ? Number(requestedYear) : undefined;
+    const validReqYear =
+      reqYearNum !== undefined && !Number.isNaN(reqYearNum) ? reqYearNum : undefined;
+
+    const fetchEntities = async (ids: string[]) => {
+      if (ids.length === 0) return [];
+      const entityUrl =
+        'https://www.wikidata.org/w/api.php?' +
+        new URLSearchParams({
+          action: 'wbgetentities',
+          ids: ids.join('|'),
+          props: 'labels|aliases|claims',
+          languages: 'en|mul|hu',
+          format: 'json',
+          origin: '*',
+        });
+      const data = await fetchWikidataJson<{
+        entities?: Record<string, WikidataEntity>;
+      }>(entityUrl);
+      if (!data?.entities) return [];
+      return ids
+        .map((id) => ({ id, entity: data.entities?.[id] }))
+        .filter((item): item is { id: string; entity: WikidataEntity } => Boolean(item.entity));
+    };
+
+    const scoreEntities = (
+      items: Array<{ id: string; entity: WikidataEntity }>,
+    ): (MediaMetadata & { score: number }) | undefined => {
+      let bestFilm: (MediaMetadata & { score: number }) | undefined;
+      let bestSeries: (MediaMetadata & { score: number }) | undefined;
+
+      for (let index = 0; index < items.length; index++) {
+        const item = items[index];
+        if (!item) continue;
+        const { entity } = item;
+        const classes =
+          entity.claims?.P31?.map((claim) =>
+            typeof claim.mainsnak?.datavalue?.value === 'object'
+              ? claim.mainsnak.datavalue.value.id
+              : undefined,
+          ).filter((value): value is string => Boolean(value)) ?? [];
+
+        const rawLetterboxdSlug = entity.claims?.P6127?.[0]?.mainsnak?.datavalue?.value;
+        const letterboxdSlug =
+          typeof rawLetterboxdSlug === 'string' && rawLetterboxdSlug.trim()
+            ? rawLetterboxdSlug.trim()
+            : undefined;
+        const hasTmdbMovie = Boolean(entity.claims?.P4947?.[0]?.mainsnak?.datavalue?.value);
+
+        const isFilm =
+          Boolean(letterboxdSlug) ||
+          hasTmdbMovie ||
+          classes.some((cls) => FILM_CLASSES.has(cls));
+        const isSeries = !isFilm && classes.some((cls) => SERIES_CLASSES.has(cls));
+        if (!isFilm && !isSeries) continue;
+
+        const entityTitles = [
+          entity.labels?.hu?.value,
+          entity.labels?.en?.value,
+          entity.labels?.mul?.value,
+          ...(entity.aliases?.hu ?? []).map((alias) => alias.value),
+          ...(entity.aliases?.en ?? []).map((alias) => alias.value),
+          ...(entity.aliases?.mul ?? []).map((alias) => alias.value),
+        ].filter((value): value is string => Boolean(value));
+
+        const exactMatch = entityTitles.some((t) => normalize(t) === normTitle);
+        const bestSim = Math.max(
+          0,
+          ...entityTitles.map((t) => titleSimilarity(t, title)),
+        );
+        if (!exactMatch && bestSim < 0.65) continue;
+
+        const years = (entity.claims?.P577 ?? [])
+          .map((claim) => {
+            const releaseValue = claim.mainsnak?.datavalue?.value;
+            const releaseDate =
+              typeof releaseValue === 'string'
+                ? releaseValue
+                : releaseValue?.time;
+            const yearMatch = releaseDate?.match(/^[+-]?(\d{4})/u);
+            return yearMatch ? Number(yearMatch[1]) : undefined;
+          })
+          .filter((value): value is number => typeof value === 'number');
+        const uniqueYears = [...new Set(years)];
+        const year = uniqueYears.length > 0 ? Math.min(...uniqueYears) : undefined;
+
+        let score = exactMatch ? 100 : Math.round(bestSim * 70);
+        score -= index * 2;
+        if (letterboxdSlug) score += 25;
+        if (hasTmdbMovie) score += 10;
+
+        if (validReqYear !== undefined && uniqueYears.length > 0) {
+          if (uniqueYears.includes(validReqYear)) score += 80;
+          else if (uniqueYears.some((y) => Math.abs(y - validReqYear) <= 1)) score += 40;
+          else score -= 120;
+        }
+
+        const englishTitle =
+          entity.labels?.en?.value ??
+          entity.labels?.mul?.value ??
+          entity.labels?.hu?.value;
+        if (!englishTitle) continue;
+
+        const candidate: MediaMetadata & { score: number } = {
+          englishTitle,
+          alternateTitles: dedupeVariants([
+            ...(entity.labels?.mul?.value ? [entity.labels.mul.value] : []),
+            ...(entity.aliases?.en ?? [])
+              .map((alias) => alias.value)
+              .filter((value): value is string => Boolean(value)),
+            ...(entity.aliases?.mul ?? [])
+              .map((alias) => alias.value)
+              .filter((value): value is string => Boolean(value)),
+            ...(entity.aliases?.hu ?? [])
+              .map((alias) => alias.value)
+              .filter((value): value is string => Boolean(value)),
+          ]),
+          letterboxdSlug,
+          year,
+          years: uniqueYears,
+          kind: isFilm ? 'film' : 'series',
+          score,
+        };
+
+        if (isFilm) {
+          if (!bestFilm || candidate.score > bestFilm.score) bestFilm = candidate;
+        } else {
+          if (!bestSeries || candidate.score > bestSeries.score) bestSeries = candidate;
+        }
+      }
+
+      if (bestFilm && bestFilm.score > 0) return bestFilm;
+      if (expectedMediaType === 'film') return bestFilm;
+      return bestSeries;
+    };
+
     const searchUrl =
       'https://www.wikidata.org/w/api.php?' +
       new URLSearchParams({
@@ -203,106 +460,59 @@ export default defineBackground(() => {
         format: 'json',
         origin: '*',
       });
-    const searchResponse = await fetch(searchUrl, {
-      headers: { Accept: 'application/json' },
-    });
-    if (!searchResponse.ok) return undefined;
-    const search = await searchResponse.json() as {
+    const search = await fetchWikidataJson<{
       search?: Array<{ id?: string }>;
-    };
-    const ids = (search.search ?? [])
+    }>(searchUrl);
+    const wbIds = (search?.search ?? [])
       .map((item) => item.id)
       .filter((id): id is string => Boolean(id));
-    if (ids.length === 0) return undefined;
 
-    const entityUrl =
-      'https://www.wikidata.org/w/api.php?' +
-      new URLSearchParams({
-        action: 'wbgetentities',
-        ids: ids.join('|'),
-        props: 'labels|aliases|claims',
-        languages: 'en|hu',
-        format: 'json',
-        origin: '*',
-      });
-    const entityResponse = await fetch(entityUrl, {
-      headers: { Accept: 'application/json' },
-    });
-    if (!entityResponse.ok) return undefined;
-    const entities = await entityResponse.json() as {
-      entities?: Record<string, {
-        labels?: Record<string, { value?: string }>;
-        aliases?: Record<string, Array<{ value?: string }>>;
-        claims?: Record<string, Array<{
-          mainsnak?: {
-            datavalue?: {
-              value?: { id?: string; time?: string } | string;
-            };
-          };
-        }>>;
-      }>;
+    const wbBest = scoreEntities(await fetchEntities(wbIds));
+    const wbYearSatisfied =
+      validReqYear === undefined ||
+      !wbBest?.years?.length ||
+      wbBest.years.some((y) => Math.abs(y - validReqYear) <= 1);
+    if (wbBest && wbBest.kind === 'film' && wbYearSatisfied) {
+      return wbBest;
+    }
+
+    const cleanQuery = sanitizeForCirrus(title);
+    if (!cleanQuery) return wbBest;
+
+    const runCirrusSearch = async (srsearch: string) => {
+      const srUrl =
+        'https://www.wikidata.org/w/api.php?' +
+        new URLSearchParams({
+          action: 'query',
+          list: 'search',
+          srsearch,
+          srnamespace: '0',
+          srlimit: '10',
+          format: 'json',
+          origin: '*',
+        });
+      const sr = await fetchWikidataJson<{
+        query?: { search?: Array<{ title?: string }> };
+      }>(srUrl);
+      return (sr?.query?.search ?? [])
+        .map((item) => item.title)
+        .filter((id): id is string => Boolean(id));
     };
 
-    for (const id of ids) {
-      const entity = entities.entities?.[id];
-      if (!entity) continue;
-      const entityTitles = [
-        entity.labels?.en?.value,
-        entity.labels?.hu?.value,
-        ...(entity.aliases?.en ?? []).map((alias) => alias.value),
-        ...(entity.aliases?.hu ?? []).map((alias) => alias.value),
-      ].filter((value): value is string => Boolean(value));
-      const exactEntityTitle = entityTitles.some(
-        (entityTitle) =>
-          normalize(entityTitle) === normalize(title) ||
-          normalize(entityTitle).includes(normalize(title)) ||
-          normalize(title).includes(normalize(entityTitle)),
-      );
-      if (!exactEntityTitle) continue;
-
-      const classes =
-        entity.claims?.P31?.map((claim) =>
-          typeof claim.mainsnak?.datavalue?.value === 'object'
-            ? claim.mainsnak.datavalue.value.id
-            : undefined,
-        ).filter((value): value is string => Boolean(value)) ?? [];
-      if (classes.includes('Q5398426') || classes.includes('Q15416')) {
-        return {
-          englishTitle: entity.labels?.en?.value ?? entity.labels?.hu?.value ?? '',
-          alternateTitles: (entity.aliases?.en ?? [])
-            .map((alias) => alias.value)
-            .filter((value): value is string => Boolean(value)),
-          kind: 'series',
-        };
-      }
-
-      const englishTitle =
-        entity.labels?.en?.value ??
-        entity.labels?.hu?.value;
-      if (!englishTitle) continue;
-
-      const releaseClaim = entity.claims?.P577?.[0];
-      const releaseValue = releaseClaim?.mainsnak?.datavalue?.value;
-      const releaseDate =
-        typeof releaseValue === 'string'
-          ? releaseValue
-          : releaseValue?.time;
-      const yearMatch = releaseDate?.match(/^([+-])?(\d{4})/u);
-      return {
-        englishTitle,
-        alternateTitles: [
-          ...(entity.aliases?.en ?? [])
-            .map((alias) => alias.value)
-            .filter((value): value is string => Boolean(value)),
-          ...(entity.aliases?.hu ?? [])
-            .map((alias) => alias.value)
-            .filter((value): value is string => Boolean(value)),
-        ],
-        year: yearMatch ? Number(yearMatch[2]) : undefined,
-        kind: 'film',
-      };
+    let srIds = await runCirrusSearch(
+      validReqYear !== undefined
+        ? `${cleanQuery} ${validReqYear} haswbstatement:P31=Q11424`
+        : `${cleanQuery} haswbstatement:P31=Q11424`,
+    );
+    if (srIds.length === 0 && validReqYear !== undefined) {
+      srIds = await runCirrusSearch(`${cleanQuery} haswbstatement:P31=Q11424`);
     }
-    return undefined;
+
+    const srBest = scoreEntities(await fetchEntities(srIds));
+    if (srBest && (!wbBest || srBest.score > wbBest.score)) {
+      return srBest;
+    }
+    return wbBest;
   };
 
   const toSlug = (title: string) =>
@@ -396,13 +606,17 @@ export default defineBackground(() => {
 
         let metadata: MediaMetadata | undefined;
         try {
-          metadata = await resolveMediaMetadata(payload.title);
+          metadata = await resolveMediaMetadata(
+            payload.title,
+            effectivePayload.year,
+            effectivePayload.mediaType,
+          );
         } catch (error) {
           reasons.push(
             `Wikidata lookup failed: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
-        if (metadata?.kind === 'series') {
+        if (metadata?.kind === 'series' && effectivePayload.mediaType !== 'film') {
           const result: RatingResponse = { series: true };
           describeLookup(payload, result, [
             'Wikidata identified this as a TV series',
@@ -410,75 +624,99 @@ export default defineBackground(() => {
           return result;
         }
 
-        const lookupVariants =
+        const lookupVariants = dedupeVariants(
           metadata?.englishTitle
             ? [
                 metadata.englishTitle,
                 ...metadata.alternateTitles,
                 ...variants(payload.title),
               ]
-            : variants(payload.title);
+            : variants(payload.title),
+        );
         const lookupYear =
           effectivePayload.year ??
           metadata?.year?.toString();
+        const knownYear = lookupYear ? Number(lookupYear) : undefined;
+        const validKnownYear =
+          knownYear !== undefined && !Number.isNaN(knownYear) ? knownYear : undefined;
 
-        for (const variant of lookupVariants) {
-          const directSlug = toSlug(variant);
-          if (directSlug) {
-            const directUrl = `https://letterboxd.com/film/${directSlug}/`;
-            try {
-              const directResponse = await fetch(directUrl, {
-                headers: { Accept: 'text/html' },
-              });
-              if (directResponse.ok) {
-                const directHtml = await directResponse.text();
-                const candidateYear = extractPageYear(directHtml);
-                const yearMatches =
-                  !lookupYear ||
-                  candidateYear === undefined ||
-                  candidateYear === Number(lookupYear);
-                const titleMatches = lookupVariants.some((variant) =>
-                  matchesTitle(extractTitle(directHtml), variant),
+        const yearMatchesCandidate = (candidateYear: number | undefined) =>
+          validKnownYear === undefined ||
+          candidateYear === undefined ||
+          Math.abs(candidateYear - validKnownYear) <= 1;
+
+        const checkedUrls = new Set<string>();
+
+        const tryDirectUrl = async (
+          directUrl: string,
+          trustedSlug: boolean,
+        ): Promise<RatingResponse | undefined> => {
+          if (checkedUrls.has(directUrl)) return undefined;
+          checkedUrls.add(directUrl);
+          try {
+            const directResponse = await scheduleLetterboxd(() =>
+              fetch(directUrl, { headers: { Accept: 'text/html' } }),
+            );
+            if (directResponse.ok) {
+              const directHtml = await directResponse.text();
+              const candidateYear = extractPageYear(directHtml);
+              const candidateTitle = extractTitle(directHtml);
+              const yearOk = yearMatchesCandidate(candidateYear);
+              const titleOk =
+                trustedSlug ||
+                lookupVariants.some((variant) =>
+                  matchesTitle(candidateTitle, variant),
                 );
-                if (yearMatches && titleMatches) {
-                  const rating = extractPageRating(directHtml);
-                  if (rating !== undefined) {
-                    const response: RatingResponse = {
-                      found: true,
-                      rating,
-                      url: directUrl,
-                    };
-                    setCachedResponse(cacheKey, response);
-                    describeLookup(payload, response, reasons);
-                    return response;
-                  }
+              if (yearOk && titleOk) {
+                const rating = extractPageRating(directHtml);
+                if (rating !== undefined) {
+                  const response: RatingResponse = {
+                    found: true,
+                    rating,
+                    url: directUrl,
+                  };
+                  setCachedResponse(cacheKey, response);
+                  describeLookup(payload, response, reasons);
+                  return response;
                 }
-              } else if (
-                directResponse.status === 403 ||
-                directResponse.status === 429 ||
-                directResponse.status >= 500
-              ) {
-                networkFailed = true;
+              } else {
                 reasons.push(
-                  `Direct ${directUrl} returned HTTP ${directResponse.status}`,
+                  `Rejected direct ${directUrl}: title="${candidateTitle || 'unknown'}", year=${candidateYear ?? 'unknown'}`,
                 );
               }
-            } catch (error) {
+            } else if (
+              directResponse.status === 403 ||
+              directResponse.status === 429 ||
+              directResponse.status >= 500
+            ) {
               networkFailed = true;
               reasons.push(
-                `Direct ${directUrl} failed: ${error instanceof Error ? error.message : String(error)}`,
+                `Direct ${directUrl} returned HTTP ${directResponse.status}`,
               );
-              // Fall through to Letterboxd search.
             }
+          } catch (error) {
+            networkFailed = true;
+            reasons.push(
+              `Direct ${directUrl} failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
           }
+          return undefined;
+        };
 
-          const searchUrl = `https://letterboxd.com/s/search/films/?q=${encodeURIComponent(variant)}`;
-          let searchHtml: string;
+        if (metadata?.letterboxdSlug) {
+          const directHit = await tryDirectUrl(
+            `https://letterboxd.com/film/${metadata.letterboxdSlug}/`,
+            true,
+          );
+          if (directHit) return directHit;
+        }
 
+        const fetchSearchSlugs = async (query: string): Promise<string[]> => {
+          const searchUrl = `https://letterboxd.com/s/search/films/${encodeURIComponent(query)}/`;
           try {
-            const searchResponse = await fetch(searchUrl, {
-              headers: { Accept: 'text/html' },
-            });
+            const searchResponse = await scheduleLetterboxd(() =>
+              fetch(searchUrl, { headers: { Accept: 'text/html' } }),
+            );
             if (!searchResponse.ok) {
               if (
                 searchResponse.status === 403 ||
@@ -490,35 +728,63 @@ export default defineBackground(() => {
                   `Search returned HTTP ${searchResponse.status}: ${searchUrl}`,
                 );
               }
-              continue;
+              return [];
             }
-            searchHtml = await searchResponse.text();
+            const searchHtml = await searchResponse.text();
+            return [
+              ...new Set(
+                [...searchHtml.matchAll(/href=["']\/film\/([a-z0-9-]+)\/["']/giu)]
+                  .map((match) => match[1])
+                  .filter((slug): slug is string => Boolean(slug)),
+              ),
+            ].filter(
+              (slug) =>
+                slug.length >= 2 &&
+                !['film', 'films', 'search', 'letterboxd'].includes(slug),
+            );
           } catch (error) {
             networkFailed = true;
             reasons.push(
               `Search request failed: ${error instanceof Error ? error.message : String(error)} (${searchUrl})`,
             );
-            continue;
+            return [];
+          }
+        };
+
+        for (const variant of lookupVariants) {
+          const directSlug = toSlug(variant);
+          if (directSlug) {
+            const slugCandidates = validKnownYear
+              ? [`${directSlug}-${validKnownYear}`, directSlug]
+              : [directSlug];
+            for (const slug of slugCandidates) {
+              const directHit = await tryDirectUrl(
+                `https://letterboxd.com/film/${slug}/`,
+                false,
+              );
+              if (directHit) return directHit;
+            }
           }
 
-          const slugs = [
-            ...new Set(
-              [...searchHtml.matchAll(/href=["']\/film\/([a-z0-9-]+)\/["']/giu)]
-                .map((match) => match[1])
-                .filter((slug): slug is string => Boolean(slug)),
-            ),
-          ].filter(
-            (slug) =>
-              slug.length >= 2 &&
-              !['film', 'films', 'search', 'letterboxd'].includes(slug),
-          );
+          let slugs = validKnownYear
+            ? await fetchSearchSlugs(`${variant} ${validKnownYear}`)
+            : [];
+          if (slugs.length === 0) {
+            slugs = await fetchSearchSlugs(variant);
+          }
+
+          let bestCandidate:
+            | { rating: number; url: string; score: number }
+            | undefined;
 
           for (const slug of slugs.slice(0, 6)) {
             const url = `https://letterboxd.com/film/${slug}/`;
+            if (checkedUrls.has(url)) continue;
+            checkedUrls.add(url);
             try {
-              const pageResponse = await fetch(url, {
-                headers: { Accept: 'text/html' },
-              });
+              const pageResponse = await scheduleLetterboxd(() =>
+                fetch(url, { headers: { Accept: 'text/html' } }),
+              );
               if (!pageResponse.ok) {
                 if (
                   pageResponse.status === 403 ||
@@ -542,13 +808,8 @@ export default defineBackground(() => {
                   titleSimilarity(candidateTitle, lookupTitle),
                 ),
               );
-              const knownYear = Number(lookupYear);
-              const yearMatches =
-                !lookupYear ||
-                candidateYear === undefined ||
-                Number.isNaN(knownYear) ||
-                Math.abs(candidateYear - knownYear) <= 1;
-              if (!yearMatches || titleScore < 0.55) {
+              const yearOk = yearMatchesCandidate(candidateYear);
+              if (!yearOk || titleScore < 0.55) {
                 reasons.push(
                   `Rejected ${url}: title="${candidateTitle || 'unknown'}", year=${candidateYear ?? 'unknown'}, score=${titleScore.toFixed(2)}`,
                 );
@@ -557,18 +818,41 @@ export default defineBackground(() => {
 
               const rating = extractPageRating(pageHtml);
               if (rating !== undefined) {
-                const response: RatingResponse = { found: true, rating, url };
-                setCachedResponse(cacheKey, response);
-                describeLookup(payload, response, reasons);
-                return response;
+                const exactYearBonus =
+                  validKnownYear !== undefined && candidateYear === validKnownYear
+                    ? 0.25
+                    : 0;
+                const totalScore = titleScore + exactYearBonus;
+                if (
+                  titleScore >= 0.9 &&
+                  (validKnownYear === undefined || candidateYear === validKnownYear)
+                ) {
+                  const response: RatingResponse = { found: true, rating, url };
+                  setCachedResponse(cacheKey, response);
+                  describeLookup(payload, response, reasons);
+                  return response;
+                }
+                if (!bestCandidate || totalScore > bestCandidate.score) {
+                  bestCandidate = { rating, url, score: totalScore };
+                }
               }
             } catch (error) {
               networkFailed = true;
               reasons.push(
                 `Candidate ${url} failed: ${error instanceof Error ? error.message : String(error)}`,
               );
-              // Continue to the next candidate.
             }
+          }
+
+          if (bestCandidate) {
+            const response: RatingResponse = {
+              found: true,
+              rating: bestCandidate.rating,
+              url: bestCandidate.url,
+            };
+            setCachedResponse(cacheKey, response);
+            describeLookup(payload, response, reasons);
+            return response;
           }
         }
 

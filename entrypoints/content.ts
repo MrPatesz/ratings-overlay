@@ -29,25 +29,30 @@ export default defineContentScript({
         .trim();
 
     const hboTitle = (root: HTMLElement) => {
-      const primary = root.querySelector<HTMLElement>(
-        '[class*="StyledPrimaryTitle"], [class*="StyledTitleWrapper"]',
+      const primary = stripBrowserMarks(
+        root.querySelector<HTMLElement>(
+          '[class*="StyledPrimaryTitle"], [class*="StyledTitleWrapper"]',
+        )?.textContent ?? '',
       );
-      const backup = root.querySelector<HTMLElement>(
-        '[class*="StyledTileBackupImageText"]',
+      const backup = stripBrowserMarks(
+        root.querySelector<HTMLElement>(
+          '[class*="StyledTileBackupImageText"]',
+        )?.textContent ?? '',
       );
-      const ariaTitle = root
-        .querySelector<HTMLElement>('a[aria-label]')
-        ?.getAttribute('aria-label');
-      const title =
-        primary?.textContent ??
-        backup?.textContent ??
-        ariaTitle;
+      const ariaTitle = stripBrowserMarks(
+        root
+          .querySelector<HTMLElement>('a[aria-label]')
+          ?.getAttribute('aria-label') ?? '',
+      );
+      const rawTitle = primary || backup || ariaTitle;
+      const baseTitle =
+        rawTitle.split(
+          /\.\s*(?:\d+\s*\/|\d+\.\s*sor|A készítés éve|Release year|Top Ten)\b/iu,
+        )[0] ?? '';
       return stripBrowserMarks(
-        (title ?? '')
-          .split(/\.\s*(?:\d+\s*\/|\d+\.\s*sor|A készítés éve|Top Ten)\b/iu)[0] ?? ''
+        baseTitle
           .replace(/\s+(?:season|évad|episode|epizód)\s+\d.*$/iu, '')
-          .replace(/\s+\(\d{4}\).*$/u, '')
-          .replace(/\s+\d{4}\s*$/, ''),
+          .replace(/\s+\(\d{4}\).*$/u, ''),
       );
     };
 
@@ -60,8 +65,37 @@ export default defineContentScript({
       );
     };
 
-    const hboYear = (root: HTMLElement) =>
-      root.querySelector<HTMLElement>('[data-testid="metadata_release_year"]')?.textContent?.trim();
+    const extractYear = (value: string | null | undefined): string | undefined => {
+      if (!value) return undefined;
+      const explicit = value.match(
+        /(?:A készítés éve|Release year|Megjelenés(?:i év)?|Year)\s*:?\s*(19\d{2}|20\d{2})\b/iu,
+      );
+      if (explicit) return explicit[1];
+      const parenthesized = value.match(/\((19\d{2}|20\d{2})\)/u);
+      if (parenthesized) return parenthesized[1];
+      const separated = value.match(/[.,·•|]\s*(19\d{2}|20\d{2})\b/u);
+      if (separated) return separated[1];
+      return undefined;
+    };
+
+    const hboYear = (root: HTMLElement) => {
+      const metadataYear = root
+        .querySelector<HTMLElement>('[data-testid="metadata_release_year"]')
+        ?.textContent?.match(/\b(19\d{2}|20\d{2})\b/u)?.[1];
+      if (metadataYear) return metadataYear;
+
+      const ariaLabel =
+        root.querySelector<HTMLElement>('a[aria-label]')?.getAttribute('aria-label') ??
+        root.getAttribute('aria-label');
+      const ariaYear = extractYear(ariaLabel);
+      if (ariaYear) return ariaYear;
+
+      const titleText =
+        root.querySelector<HTMLElement>(
+          '[class*="StyledPrimaryTitle"], [class*="StyledTitleWrapper"], [class*="StyledTileBackupImageText"]',
+        )?.textContent;
+      return titleText?.match(/\((19\d{2}|20\d{2})\)/u)?.[1];
+    };
 
     const hboMediaType = (root: HTMLElement): 'film' | 'series' => {
       const anchor = root.querySelector<HTMLAnchorElement>('a[href]');
