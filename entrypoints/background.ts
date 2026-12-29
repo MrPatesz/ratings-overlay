@@ -6,23 +6,23 @@ export default defineBackground(() => {
   };
 
   type RatingResponse =
-    | { found: true; rating: number; url: string }
-    | { found: false }
-    | { error: true }
-    | { series: true }
-    | { live: true };
+    | { status: 'found'; rating: number; url: string }
+    | { status: 'not-found' }
+    | { status: 'error' }
+    | { status: 'series' }
+    | { status: 'live' };
 
   type ResolvedRatingResponse = Extract<
     RatingResponse,
-    { found: true }
+    { status: 'found' }
   >;
 
   type CacheEntry = {
-    response: RatingResponse;
+    response: ResolvedRatingResponse;
     expiresAt: number;
   };
 
-  const CACHE_STORAGE_KEY = 'letterboxd-rating-cache-v8';
+  const CACHE_STORAGE_KEY = 'letterboxd-rating-cache-v9';
   const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
   const memoryCache = new Map<string, CacheEntry>();
   const inflight = new Map<string, Promise<RatingResponse>>();
@@ -94,11 +94,7 @@ export default defineBackground(() => {
     const now = Date.now();
 
     for (const [key, entry] of Object.entries(entries)) {
-      if (
-        entry.expiresAt > now &&
-        'found' in entry.response &&
-        entry.response.found
-      ) {
+      if (entry.expiresAt > now && entry.response?.status === 'found') {
         memoryCache.set(key, entry);
       }
     }
@@ -123,13 +119,11 @@ export default defineBackground(() => {
       void persistCache();
       return undefined;
     }
-    return 'found' in entry.response && entry.response.found
-      ? entry.response
-      : undefined;
+    return entry.response.status === 'found' ? entry.response : undefined;
   };
 
   const setCachedResponse = (key: string, response: RatingResponse) => {
-    if (!('found' in response) || !response.found) return;
+    if (response.status !== 'found') return;
     memoryCache.set(key, {
       response,
       expiresAt: Date.now() + CACHE_TTL_MS,
@@ -545,31 +539,37 @@ export default defineBackground(() => {
     reasons: string[],
   ) => {
     const label = `${payload.title}${payload.year ? ` (${payload.year})` : ''}`;
-    if ('found' in result && result.found) {
-      console.info(`[Letterboxd] RESOLVED "${label}"`, {
-        rating: result.rating,
-        url: result.url,
-      });
-    } else if ('live' in result && result.live) {
-      console.info(
-        `[Letterboxd] LIVE "${label}"`,
-        reasons.length > 0 ? reasons.join('; ') : 'Identified as a live stream',
-      );
-    } else if ('series' in result && result.series) {
-      console.info(
-        `[Letterboxd] SERIES "${label}"`,
-        reasons.length > 0 ? reasons.join('; ') : 'Identified as a TV series',
-      );
-    } else if ('error' in result && result.error) {
-      console.error(
-        `[Letterboxd] ERROR "${label}"`,
-        reasons.length > 0 ? reasons.join('; ') : 'Unknown lookup failure',
-      );
-    } else {
-      console.warn(
-        `[Letterboxd] N/A "${label}"`,
-        reasons.length > 0 ? reasons.join('; ') : 'No matching film or rating found',
-      );
+    switch (result.status) {
+      case 'found':
+        console.info(`[Letterboxd] RESOLVED "${label}"`, {
+          rating: result.rating,
+          url: result.url,
+        });
+        break;
+      case 'live':
+        console.info(
+          `[Letterboxd] LIVE "${label}"`,
+          reasons.length > 0 ? reasons.join('; ') : 'Identified as a live stream',
+        );
+        break;
+      case 'series':
+        console.info(
+          `[Letterboxd] SERIES "${label}"`,
+          reasons.length > 0 ? reasons.join('; ') : 'Identified as a TV series',
+        );
+        break;
+      case 'error':
+        console.error(
+          `[Letterboxd] ERROR "${label}"`,
+          reasons.length > 0 ? reasons.join('; ') : 'Unknown lookup failure',
+        );
+        break;
+      case 'not-found':
+        console.warn(
+          `[Letterboxd] N/A "${label}"`,
+          reasons.length > 0 ? reasons.join('; ') : 'No matching film or rating found',
+        );
+        break;
     }
   };
 
@@ -585,9 +585,9 @@ export default defineBackground(() => {
       }
 
       const payload = (message as { payload?: RatingRequest }).payload;
-      if (!payload?.title) return Promise.resolve({ found: false });
+      if (!payload?.title) return Promise.resolve({ status: 'not-found' });
       if (payload.mediaType === 'live') {
-        const result: RatingResponse = { live: true };
+        const result: RatingResponse = { status: 'live' };
         describeLookup(payload, result, [
           `HBO tile identifies "${payload.title}" as a live stream`,
         ]);
@@ -595,7 +595,7 @@ export default defineBackground(() => {
       }
       if (payload.mediaType === 'series') {
         const anchorTitle = payload.title;
-        const result: RatingResponse = { series: true };
+        const result: RatingResponse = { status: 'series' };
         describeLookup(payload, result, [
           `HBO poster URL identifies "${anchorTitle}" as a series`,
         ]);
@@ -650,7 +650,7 @@ export default defineBackground(() => {
           );
         }
         if (metadata?.kind === 'series' && effectivePayload.mediaType !== 'film') {
-          const result: RatingResponse = { series: true };
+          const result: RatingResponse = { status: 'series' };
           describeLookup(payload, result, [
             'Wikidata identified this as a TV series',
           ]);
@@ -704,7 +704,7 @@ export default defineBackground(() => {
                 const rating = extractPageRating(directHtml);
                 if (rating !== undefined) {
                   const response: RatingResponse = {
-                    found: true,
+                    status: 'found',
                     rating,
                     url: directUrl,
                   };
@@ -878,7 +878,11 @@ export default defineBackground(() => {
                     titleScore >= 0.9 &&
                     (validKnownYear === undefined || candidateYear === validKnownYear)
                   ) {
-                    const response: RatingResponse = { found: true, rating, url };
+                    const response: RatingResponse = {
+                      status: 'found',
+                      rating,
+                      url,
+                    };
                     setCachedResponse(cacheKey, response);
                     describeLookup(payload, response, reasons);
                     return response;
@@ -900,7 +904,7 @@ export default defineBackground(() => {
 
           if (bestCandidate) {
             const response: RatingResponse = {
-              found: true,
+              status: 'found',
               rating: bestCandidate.rating,
               url: bestCandidate.url,
             };
@@ -911,8 +915,8 @@ export default defineBackground(() => {
         }
 
         const result: RatingResponse = networkFailed
-          ? { error: true }
-          : { found: false };
+          ? { status: 'error' }
+          : { status: 'not-found' };
         describeLookup(payload, result, reasons);
         return result;
       })();

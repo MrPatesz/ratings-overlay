@@ -5,11 +5,11 @@ export default defineContentScript({
   ],
   main() {
     type RatingResponse =
-      | { found: true; rating: number; url: string }
-      | { found: false }
-      | { error: true }
-      | { series: true }
-      | { live: true };
+      | { status: 'found'; rating: number; url: string }
+      | { status: 'not-found' }
+      | { status: 'error' }
+      | { status: 'series' }
+      | { status: 'live' };
 
     type RatingRequest = {
       title: string;
@@ -274,26 +274,17 @@ export default defineContentScript({
           payload,
         })) as RatingResponse;
 
-        if (response && 'error' in response && response.error) {
-          ensureBadge(container, 'error');
-          return;
-        }
-
-        if (response && 'live' in response && response.live) {
-          ensureBadge(container, 'live');
-          return;
-        }
-
-        if (response && 'series' in response && response.series) {
-          ensureBadge(container, 'series');
-          return;
-        }
-
-        if (!('found' in response) || !response.found) {
+        if (!response) {
           ensureBadge(container, 'not-found');
           return;
         }
-        ensureBadge(container, 'found', response.rating, response.url);
+
+        if (response.status === 'found') {
+          ensureBadge(container, 'found', response.rating, response.url);
+          return;
+        }
+
+        ensureBadge(container, response.status);
       } catch {
         ensureBadge(container, 'error');
       }
